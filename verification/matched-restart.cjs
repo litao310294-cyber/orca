@@ -102,7 +102,8 @@ async function marker(page,handle) {
 async function measure(env,destination,iteration) {
   const {page,worktree,label}=env
   const outcome={build:label,destination,iteration,before:null,after:null,noticed:false}
-  let handle
+  let handle, ptyId
+  const paneNotice=page.getByRole('button',{name:'Restart',exact:true})
   let stage='select A'
   try {
     await closeMenus(page)
@@ -117,7 +118,6 @@ async function measure(env,destination,iteration) {
     handle=launched.outcome?.handle
     assert(handle)
     stage='wait for native raw foreground'
-    let ptyId
     const expires=Date.now()+11000
     while (Date.now()<expires) {
       const result=await rpc(page,'terminal.list',{handles:[handle],includePreview:false})
@@ -131,13 +131,27 @@ async function measure(env,destination,iteration) {
     }
     assert(ptyId && outcome.before?.foreground.name==='codex' && outcome.before.chosen==='A' &&
            !outcome.before.stale.length && await marker(page,handle))
+    outcome.before.visible=await paneNotice.first().isVisible()
     stage='pick via status bar menu'
-    const menu=await openCodex(page)
     const text=destination==='B'?'codex-b@example.invalid':'System default'
-    await menu.locator('[data-variant="account-row"]').filter({hasText:text}).first().press('Enter')
+    const chosen=()=>page.evaluate(async()=> (await window.api.codexAccounts.list()).activeAccountId)
+    const wanted=destination==='B'?'codex-b':null
+    outcome.menuAttempts=0
+    for (let attempt=1;attempt<=3;attempt++) {
+      outcome.menuAttempts=attempt
+      try {
+        const menu=await openCodex(page)
+        await menu.locator('[data-variant="account-row"]').filter({hasText:text}).first().press('Enter')
+        break
+      } catch (error) {
+        if (await chosen()===wanted) break
+        if (attempt===3) throw error
+        await closeMenus(page)
+        await pause(350)
+      }
+    }
     stage='measure notice for twelve seconds'
     const until=Date.now()+12000
-    const paneNotice=page.getByRole('button',{name:'Restart',exact:true})
     while (Date.now()<until) {
       if (await paneNotice.first().isVisible()) {
         outcome.noticed=true
@@ -147,10 +161,15 @@ async function measure(env,destination,iteration) {
       await pause(200)
     }
     outcome.after=await inspect(page,ptyId)
+    outcome.after.visible=await paneNotice.first().isVisible()
     if (outcome.after.chosen!==destination) outcome.blocked='menu did not change the selection'
   } catch (error) {
     outcome.blocked=stage
     outcome.error=error.name
+    if (ptyId && !outcome.after) {
+      outcome.after=await inspect(page,ptyId).catch(()=>null)
+      if (outcome.after) outcome.after.visible=await paneNotice.first().isVisible().catch(()=>false)
+    }
   } finally {
     if (handle) {
       try { await rpc(page,'terminal.close',{terminal:handle}) }
@@ -167,6 +186,7 @@ async function extra({page,label}) {
     await menu.locator('[data-variant="account-row"]').filter({hasText:'System default'}).first().press('Enter')
     await closeMenus(page)
     const selected=await page.evaluate(async()=> (await window.api.codexAccounts.list()).activeAccountId)
+    report('System default selection',{build:label,selected:account(selected)})
     const reopened=await openCodex(page)
     const marked=await reopened.locator('[data-variant="account-row"][aria-current="true"]').filter({hasText:'System default'}).first().isVisible()
     report('System default menu',{build:label,selected:account(selected),marked})
